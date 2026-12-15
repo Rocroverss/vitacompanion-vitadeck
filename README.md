@@ -1,8 +1,10 @@
 # Vitacompanion
 
-Vitacompanion is a user module which makes developing homebrews for the PS Vita device easier. It does two things:
-- Open a FTP server on port 1337
-- Listen to commands on port 1338
+Vitacompanion is a user module which makes developing homebrews for the PS Vita device easier. It:
+
+- Opens a FTP server on port 1337
+- Listens to commands on port 1338
+- Simulates controller and touch input through a small kernel module
 
 # Build
 
@@ -13,13 +15,64 @@ cmake ..
 make
 ```
 
+For a side-by-side test build that does not replace the canonical
+`1337`/`1338` service, configure distinct ports and a distinct module name:
+
+```bash
+cmake .. \
+  -DVITACOMPANION_FTP_PORT=1340 \
+  -DVITACOMPANION_CMD_PORT=1341 \
+  -DVITACOMPANION_MODULE_NAME=vitacompanion_test
+make
+```
+
 # Install
 
-Run VitaShell on your PS Vita, press SELECT to activate the FTP server and copy `vitacompanion.suprx` to `ur0:/tai`. Finally, add the following line to `ur0:/tai/config.txt`:
+Run VitaShell on your PS Vita, press SELECT to activate the FTP server and
+copy both `vitacompanion.suprx` and `vitacompanion_kernel.skprx` to
+`ur0:/tai`. Add the kernel module under `*KERNEL` and the user module under
+`*main` in `ur0:/tai/config.txt`:
 
 ```
+*KERNEL
+ur0:tai/vitacompanion_kernel.skprx
+
 *main
 ur0:tai/vitacompanion.suprx
+```
+
+The two modules are loaded separately by taiHEN. The kernel module is required
+because the user module imports its input API; the user module does not load
+the kernel module itself. Reboot after replacing either module so older copies
+are not left resident in memory.
+
+# Memory allocation
+
+The user plugin provides its own 1 MiB C heap because it is an injected
+`-nostdlib` module. At startup it allocates a cached
+`SCE_KERNEL_MEMBLOCK_TYPE_USER_RWDATA` block in the host process, obtains its
+mapped base, and creates a SceLibKernel mspace over that block. `malloc`,
+`calloc`, `realloc`, and `free` use that mspace. Module shutdown destroys the
+mspace before freeing the memblock.
+
+This memory is charged to the host process's normal Sysmem budget.
+VitaCompanion does not reserve a dormant thread stack or create a separate
+memory domain.
+
+# Build configuration
+
+Production builds should use `CMAKE_BUILD_TYPE=Release` and leave
+`VITACOMPANION_ENABLE_LOGGING` set to its default value, `OFF`. With logging
+disabled, VitaCompanion and the embedded FTP server compile out their logging
+calls and format strings rather than merely leaving callbacks unset.
+
+For example:
+
+```sh
+cmake -S . -B build/release \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DVITACOMPANION_ENABLE_LOGGING=OFF
+cmake --build build/release
 ```
 
 # Usage
@@ -28,9 +81,40 @@ ur0:tai/vitacompanion.suprx
 
 You can upload stuff to your vita by running:
 ```
-curl --ftp-method nocwd -T somefile.zip ftp://IP_TO_VITA:1337/ux0:/somedir/
+curl -q -T somefile.zip ftp://IP_TO_VITA:1337/ux0:/somedir/somefile.zip
 ```
-Or you can use your regular FTP client.
+Or you can use your regular FTP client. The server accepts both Vita-style
+paths such as `ux0:/somedir/` and FTP absolute paths such as `/ux0:/somedir/`.
+It supports passive mode with `PASV`/`EPSV`, unrestricted IPv4 active mode
+with `PORT`/`EPRT`, modern and traditional directory listings, ASCII and binary
+transfers, file metadata, and transfer restart/append commands for compatibility
+with generic FTP clients.
+
+Binary transfers use a fixed pool of four 64 KiB buffers, reserving 256 KiB
+of the plugin's 1 MiB heap when the FTP service starts. Up to four binary
+uploads or downloads can therefore run concurrently without allocating a new
+transfer buffer for each operation. If all four slots are occupied, the server
+keeps the control connection open and replies with
+`450 Transfer slot unavailable; retry later.`. Simultaneous reads of the same
+path are allowed, but an overlapping operation involving a writer is rejected
+with `450 File busy.` before the destination is opened or truncated. Transfer
+admission canonicalizes Vita path aliases without changing the path used for
+I/O: Unicode case variants, an omitted slash after the device colon, repeated
+separators, `.` components, and `..` components clamped at the device root all
+share one conflict identity. Case mapping uses a fixed one-to-one Unicode table
+rather than the host process locale.
+
+FTP has no standard mechanism for advertising this active-transfer limit.
+Configure FileZilla's simultaneous-transfer, simultaneous-upload, and per-site
+connection limits to four when using the full pool capacity. A temporary `450`
+may be retried by the client, but it does not cause FileZilla to learn a lower
+server limit.
+
+If you want curl to send the full FTP path directly instead of changing
+directories first, use the double-slash URL form:
+```
+curl -q --ftp-method nocwd ftp://IP_TO_VITA:1337//ux0:/somedir/
+```
 
 ## Command server
 
@@ -43,14 +127,76 @@ echo reboot | nc IP_TO_PSVITA 1338
 
 Note that you need to append a newline character to the command that you send. `echo` already adds one, which is why it works here.
 
+Multiple commands can be executed sequentially by separating them with
+semicolons. The final semicolon is optional:
+
+```
+echo 'press cross; wait 100ms; release cross' | nc IP_TO_PSVITA 1338
+```
+
 ### Available commands
 
-| Command   | Arguments     | Explanation                  |
-| --------- | ------------- | ---------------------------- |
-| `destroy` | none          | kill all running applications |
-| `launch`  | `<TITLEID>`   | launch an application by id e.g. `launch VHBB00001` to launch the [Vita Homebrew Browser](https://github.com/devnoname120/vhbb) |
-| `reboot`  | none          | reboot the console           |
-| `screen`  | `on` or `off` | turn screen on or off        |
+| Command   | Arguments                       | Explanation                  |
+| --------- | ------------------------------- | ---------------------------- |
+| `help`    | none                            | display the help screen      |
+| `battery` | none                            | show battery percentage and charging status |
+| `destroy` | none                            | legacy alias to quit all apps |
+| `kill`    | `<TITLEID>`                     | legacy alias to quit an app by id |
+| `launch`  | `<TITLEID>`                     | launch an application by id e.g. `launch VHBB00001` to launch the [Vita Homebrew Browser](https://github.com/devnoname120/vhbb) |
+| `nosleep` | `on`, `off` or `status`         | enable or disable automatic suspend prevention. This is enabled by default at boot |
+| `press`   | input target and values         | press a button, position a stick, or start/update a touch |
+| `promote` | `<directory>`                   | promote an extracted Vita application directory |
+| `quit`    | `<TITLEID>` or `all`            | quit an application by id, or all running applications |
+| `reboot`  | none                            | reboot the console           |
+| `release` | input target                    | release one input or all synthetic input |
+| `screen`    | `on` or `off`                   | turn screen on or off        |
+| `screenshot` | none                          | take and time-stamp the newest screenshot |
+| `uninstall` | `<TITLEID>`                     | uninstall an application by id |
+| `version`   | none                            | display the loaded Vita Companion module version |
+| `wait`    | duration ending in `ms` or `s`  | wait before executing the next chained command |
+
+`wait` accepts integer durations such as `wait 1000ms` and `wait 3s`.
+
+`promote` accepts only an extracted application directory, for example
+`promote ux0:data/my-homebrew`. It does not extract or install VPK files. If
+the directory does not already contain `sce_sys/package/head.bin`, Vita
+Companion generates compatible promotion metadata from `sce_sys/param.sfo`,
+including a fallback content ID for homebrew that omits `CONTENT_ID`.
+
+Buttons use the following form:
+
+```
+press cross
+release cross
+```
+
+Supported button names are `select`, `start`, `up`, `right`, `down`, `left`,
+`l`, `r`, `l1`, `r1`, `l2`, `r2`, `l3`, `r3`, `triangle`, `circle`, `cross`
+(`x` is an alias), `square`, and `ps`.
+
+Use `left-stick` or `right-stick` as the analog-stick target. Coordinates are
+integers from 0 through 255, with 128 as the center:
+
+```
+press left-stick 0 128
+release left-stick
+press right-stick 255 128
+release right-stick
+```
+
+Front and rear touches have four independently controlled slots, numbered 0
+through 3. Repeating `press` for an active slot moves that same touch while
+preserving its contact ID. Coordinates use the Vita's raw 1920 by 1088 touch
+space:
+
+```
+press front-touch 0 960 544
+release front-touch 0
+press rear-touch 1 400 300
+release rear-touch 1
+```
+
+Use `release all` to clear every synthetic button, stick, and touch.
  
  **Note**: Commands are defined in [`src/cmd_definitions.c`](https://github.com/robsdedude/vitacompanion/blob/master/src/cmd_definitions.c), you can add new commands there.
  

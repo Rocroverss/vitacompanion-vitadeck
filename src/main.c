@@ -1,50 +1,86 @@
+#include "main.h"
+
 #include <psp2/kernel/modulemgr.h>
 #include <psp2/kernel/threadmgr.h>
+#if ENABLE_LOGGING == 1
+#include <psp2/io/fcntl.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
-#include <taihen.h>
-#define TAIPOOL_AS_STDLIB
 #include "cmd.h"
-#include "main.h"
+#include "heap.h"
+#include "input.h"
+#include "log.h"
 #include "net.h"
-
-#include <taipool.h>
+#include "nosleep.h"
 
 extern SceUID net_thid;
-extern int all_is_up;
-extern int net_connected;
 
-int run;
+volatile int run;
 
 void __unused _start() __attribute__((weak, alias("module_start")));
 int __unused module_start(SceSize argc, const void* args)
 {
-    // Required for ftpvita
-    taipool_init(1 * 1024 * 1024);
+    int result;
+
+    (void)argc;
+    (void)args;
+
+    result = heap_init(1 * 1024 * 1024);
+    LOG("VitaCompanion startup, heap: 0x%08X\n", result);
+    if (result < 0)
+        return result;
+
+    result = input_start();
+    if (result < 0)
+    {
+        LOG("input_start failed: 0x%08X\n", result);
+        heap_term();
+        return result;
+    }
 
 #if ENABLE_LOGGING == 1
     SceUID fd = sceIoOpen("ux0:dump/vitacompanion_log.txt", SCE_O_TRUNC | SCE_O_CREAT | SCE_O_WRONLY, 0666);
     sceIoClose(fd);
 #endif
     run = 1;
-    net_start();
+    result = nosleep_start();
+    if (result < 0)
+    {
+        LOG("nosleep_start failed: 0x%08X\n", result);
+        run = 0;
+        input_end();
+        heap_term();
+        return result;
+    }
+    result = net_start();
+    if (result < 0)
+    {
+        LOG("net_start failed: 0x%08X\n", result);
+        run = 0;
+        nosleep_end();
+        input_end();
+        heap_term();
+        return result;
+    }
 
+    LOG("VitaCompanion worker started\n");
     return SCE_KERNEL_START_SUCCESS;
 }
 
 int __unused module_stop(SceSize argc, const void* args)
 {
+    (void)argc;
+    (void)args;
+
     run = 0;
     sceKernelWaitThreadEnd(net_thid, NULL, NULL);
 
-    if (all_is_up)
-    {
-        net_end();
-        cmd_end();
-    }
-
-    taipool_term();
+    net_end();
+    nosleep_end();
+    input_end();
+    heap_term();
 
     return SCE_KERNEL_STOP_SUCCESS;
 }
