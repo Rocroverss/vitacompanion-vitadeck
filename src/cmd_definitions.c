@@ -11,16 +11,15 @@
 #include <stdio.h>
 #include <string.h>
 #include <vitasdk.h>
-#include <appmgr.h>
+#include <psp2/appmgr.h>
 #include <psp2/display.h>
 #include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
-#include <kernel/iofilemgr.h>
+#include <psp2/power.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/modulemgr.h>
 #include <psp2/kernel/threadmgr.h>
-#include <power.h>
 #include <psp2/rtc.h>
 #include <taihen.h>
 

@@ -138,8 +138,7 @@ add_dependencies(vitacompanion vitacompanion_kernel_stubs)
 target_link_libraries(vitacompanion
   taihen_stub
   ftpvita
-  k
-  gcc
+  SceLibc_stub_weak
   SceLibKernel_stub_weak
   SceSysmem_stub
   SceNet_stub_weak
@@ -154,6 +153,7 @@ target_link_libraries(vitacompanion
   ScePower_stub
   SceDisplay_stub
   ${CMAKE_CURRENT_BINARY_DIR}/libvitacompanion_kernel_stub.a
+  gcc
 )
 
 
